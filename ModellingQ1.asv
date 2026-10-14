@@ -1,0 +1,12 @@
+%% Q1.1 - Kinematics %%
+
+cleae; clr;
+
+syms thetaL thetaR thetaL_dot thetaR_dot Rm real
+
+% Positions (x & y) 
+x = Rm/2 * (thetaL + thetaR);
+y = Rm/2 * (thetaL - thetaR);
+
+% Velocity (x_dot & y_dot)
+
