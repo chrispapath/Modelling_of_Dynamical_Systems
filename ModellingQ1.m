@@ -384,3 +384,42 @@ pretty(x_n)
 
 disp('Nonlinear state-space equations: dx_n/dt = f_n(x_n, u_n) =')
 pretty(f_n)
+
+
+
+%% Local Trajectory Function
+function [p,v,acc,j] = trajectoryReference(name,t,T,center,a,b)
+% Analytical time derivatives for all reference paths.
+omega = 2*pi/T;
+phase = omega*t;
+if strcmp(name,'Diamond')
+    vertices = [a 0; 0 b; -a 0; 0 -b; a 0] + center;
+    segment_time = T/4;
+    segment = min(floor(t/segment_time),3);
+    s = max(0,min(1,(t-segment*segment_time)/segment_time));
+    delta = vertices(segment+2,:)-vertices(segment+1,:);
+    q = 10*s.^3-15*s.^4+6*s.^5;
+    q_dot = (30*s.^2-60*s.^3+30*s.^4)/segment_time;
+    q_ddot = (60*s-180*s.^2+120*s.^3)/segment_time^2;
+    q_dddot = (60-360*s+360*s.^2)/segment_time^3;
+    p = vertices(segment+1,:)+delta.*q;
+    v = delta.*q_dot;
+    acc = delta.*q_ddot;
+    j = delta.*q_dddot;
+    % Velocity and acceleration vanish at vertices. Jerk has finite jumps;
+    % use the outgoing segment at internal vertices and incoming at t=T.
+else
+    sin_coeff = [0 b];
+    cos_coeff = [a 0];
+    p = repmat(center,numel(t),1);
+    v = zeros(numel(t),2); acc = v; j = v;
+    for harmonic = 1:size(sin_coeff,1)
+        w = harmonic*omega;
+        sn = sin(harmonic*phase); cs = cos(harmonic*phase);
+        p = p + sn*sin_coeff(harmonic,:) + cs*cos_coeff(harmonic,:);
+        v = v + w*(cs*sin_coeff(harmonic,:) - sn*cos_coeff(harmonic,:));
+        acc = acc - w^2*(sn*sin_coeff(harmonic,:) + cs*cos_coeff(harmonic,:));
+        j = j - w^3*(cs*sin_coeff(harmonic,:) - sn*cos_coeff(harmonic,:));
+    end
+end
+end
