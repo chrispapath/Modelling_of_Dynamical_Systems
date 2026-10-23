@@ -20,7 +20,29 @@ params.mu_lx = 0.012;        % [CALCULATED] X-axis viscous friction [N*s/m]
 params.mu_ly = 0.012;        % [CALCULATED] Y-axis viscous friction [N*s/m]
 params.mu_r = 0.04;         % [CALCULATED] Viscous rolling friction [N*s/m]
 
+% Nozzle/Thermal
+params.heater_voltage = 24; % [DATASHEET] Heater rated voltage [V]
+params.heater_power = 40;   % [DATASHEET] E3D V6 heater rated power [W]
+params.R_n = params.heater_voltage^2/params.heater_power; % [CALCULATED] Nominal heater resistance [Ohm]
+params.L_n = 0.1e-3;        % [ASSUMPTION] Equivalent circuit inductance [H]
+params.C_n = 100e-6;        % [ASSUMPTION] Equivalent circuit capacitance [F]
+params.C_tn = 12;           % [ESTIMATE] Nozzle thermal capacity [J/K]
+params.R_tn = 8;            % [ASSUMPTION] Thermal loss resistance [K/W]
+params.T_n_ref = 215 + 273.15; % [LITERATURE-BASED CHOICE] PLA nozzle temperature, 210 degC [K]
+params.T_e = 25 + 273.15;   % Room temperature, 25 degC [K]
+params.T_b = 60 + 273.15;   % [LITERATURE-BASED CHOICE] PLA bed temperature, 60 degC [K]
 
+% Filament
+params.material = 'PLA';   % [CHOICE] Filament material
+params.rho = 1240;         % [LITERATURE] PLA density [kg/m^3]
+params.c_p = 1400;         % [LITERATURE] PLA specific heat capacity [J/(kg*K)]
+params.k = 0.2;           % [LITERATURE] PLA thermal conductivity [W/(m*K)]
+params.filament_side = sqrt(0.45e-3 * 0.20e-3); % [m] = 0.30 mm
+params.h_air = 10;             % [ASSUMPTION] Air convection [W/(m^2*K)]
+params.h_bed = 100;            % [ASSUMPTION] Effective bed contact [W/(m^2*K)]
+
+% Assume deposited PLA starts at the first-layer nozzle setpoint.
+params.T_filament_initial = params.T_n_ref; % [K]
 %% Q1.1 - Kinematics %%
 
 fprintf('\n==================================================\n');
@@ -385,6 +407,174 @@ pretty(x_n)
 disp('Nonlinear state-space equations: dx_n/dt = f_n(x_n, u_n) =')
 pretty(f_n)
 
+fprintf('\n==================================================\n');
+fprintf('         Q1.6 - PRINTING A CIRCLE OF FILAMENT\n');
+fprintf('==================================================\n\n')
+
+%% 1.Defining the circle 
+
+v_0 = 0.40;                     % Q1.4 print speed
+R = 0.1;                       % Circle radius [m] (D = 0.20 m fits inside 0.25 m bed)
+
+loop_length = 2 * pi * R;       % Total circular perimeter [m]
+t_print = loop_length / v_0;    % Total print time [s]
+
+% Split the deposited filament into N pieces.
+N = 120;
+ds = loop_length / N;
+s = ((1:N)' - 0.5) * ds;
+
+% Find when the print head reaches each piece at constant speed v_0.
+deposition_time = s / v_0;
+deposition_time(1) = 0;
+
+
+%% 2. Thermal model coefficients
+
+rho = params.rho;               % Density [kg/m^3]
+cp = params.c_p;                % Specific heat capacity [J/(kg K)]
+k = params.k;                   % Thermal conductivity [W/(m K)]
+w = params.filament_side;       % Square filament side [m]
+
+T_air = params.T_e;             % Air temperature [K]
+T_bed = params.T_b;             % Bed temperature [K]
+T_deposit = params.T_filament_initial; % Deposited filament temperature [K]
+
+%% 3. Time grid and temperature storage
+
+tolerance = 1.0;                % "Nearly uniform": max-min <= 1 K
+dt = min(0.01, ...
+    0.4 / (2*params.k/(params.rho*params.c_p*ds^2) + ...
+        (3*params.h_air + params.h_bed) /(params.rho*params.c_p*params.filament_side)));
+
+
+time = (0:dt:60)';              % Simulate for at most 60 s
+
+T = NaN(N,1);                   % NaN means "not printed yet"
+T_history = NaN(N,numel(time));
+T_min = NaN(numel(time),1);
+T_max = NaN(numel(time),1);
+
+previous_count = 0;
+uniform_time = NaN;
+
+%% 4. Deposit new pieces and update their temperatures
+
+for step = 1:numel(time)
+
+    current_time = time(step);
+
+    % Pieces whose deposition time has arrived now exist.
+    active_count = sum(deposition_time <= current_time);
+    T(previous_count+1:active_count) = T_deposit;
+    previous_count = active_count;
+
+    % Record temperatures before the next time step.
+    T_history(:,step) = T;
+    T_active = T(1:active_count);
+
+    T_min(step) = min(T_active);
+    T_max(step) = max(T_active);
+
+    % Stop once the completed loop is nearly uniform.
+    if current_time >= t_print && active_count == N && ...
+            T_max(step)-T_min(step) <= tolerance
+        uniform_time = current_time;
+        break
+    end
+
+    % Heat conduction between neighboring filament pieces.
+    conduction = zeros(active_count,1);
+
+    if active_count > 1
+        if current_time < t_print
+            % Before printing ends: an open strand.
+            conduction(1) = params.k/(params.rho*params.c_p)*(T_active(2)-T_active(1))/ds^2;
+            conduction(end) = params.k/(params.rho*params.c_p)*(T_active(end-1)-T_active(end))/ds^2;
+
+            if active_count > 2
+                conduction(2:end-1) = params.k/(params.rho*params.c_p) * (T_active(3:end) - 2*T_active(2:end-1) + T_active(1:end-2))/ds^2;
+            end
+        else
+            % After printing ends: first and last pieces are neighbors.
+            T_next = T_active([2:end,1]);
+            T_previous = T_active([end,1:end-1]);
+
+            conduction = params.k/(params.rho*params.c_p) * (T_next - 2*T_active + T_previous)/ds^2;
+        end
+    end
+
+    air_exchange = -3*params.h_air / (params.rho*params.c_p*params.filament_side) * (T_active-params.T_e);
+
+    bed_exchange = -params.h_bed / (params.rho*params.c_p*params.filament_side) * (T_active-params.T_b);
+
+    % Rate of temperature change from all three heat-transfer terms.
+    dT_dt = conduction + air_exchange + bed_exchange;
+
+    % Advance the deposited pieces by one time step.
+    T(1:active_count) = T_active + dt*dT_dt;
+end
+
+%5.results
+
+time = time(1:step);
+T_history = T_history(:,1:step);
+T_min = T_min(1:step);
+T_max = T_max(1:step);
+
+if isnan(uniform_time)
+    fprintf('The 1 K criterion was not reached within 60 s.\n');
+else
+    fprintf('Loop length: %.4f m\n',loop_length);
+    fprintf('Nearly uniform at %.2f s from start.\n',uniform_time);
+    fprintf('That is %.2f s after printing ends.\n', ...
+        uniform_time-t_print);
+end
+
+%Plot: Temperature range changes
+
+cooling_figure = figure('Color','w');
+hold on
+
+p_max = plot(time,T_max-273.15,'r','LineWidth',1.5);
+p_min = plot(time,T_min-273.15,'b','LineWidth',1.5);
+xline(t_print,'k:','Printing complete');
+
+grid on
+xlabel('Time since printing began [s]')
+ylabel('Filament temperature [degC]')
+title('Temperature range during and after printing')
+legend([p_max,p_min],{'Maximum','Minimum'},'Location','best')
+
+
+snapshot_times = [0.5 * t_print, t_print, t_print + 1.0, t_print + 3.0, uniform_time];
+snapshot_labels = { ...
+    sprintf('t = %.2f s (50%% printed)', 0.5 * t_print), ...
+    sprintf('t = %.2f s (100%% printed / loop closes)', t_print), ...
+    sprintf('t = %.2f s (1 s after print)', t_print + 1.0), ...
+    sprintf('t = %.2f s (3 s after print)', t_print + 3.0), ...
+    sprintf('t = %.2f s (Nearly uniform)', uniform_time)};
+
+arc_figure = figure('Color', 'w');
+hold on
+colors = lines(numel(snapshot_times));
+
+for k_snap = 1:numel(snapshot_times)
+    % Find the closest time index in the simulation
+    [~, idx] = min(abs(time - snapshot_times(k_snap)));
+
+    % Plot temperature in degC against arc length in mm (or m)
+    plot(s * 1000, T_history(:, idx) - 273.15, ...
+        'LineWidth', 1.8, 'Color', colors(k_snap, :), ...
+        'DisplayName', snapshot_labels{k_snap});
+end
+
+xlim([0, loop_length * 1000])
+grid on
+xlabel('Arc length s [mm]')
+ylabel('Filament temperature [degC]')
+title('Filament temperature profile along arc length s')
+legend('Location', 'best')
 
 
 %% Local Trajectory Function
